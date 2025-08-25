@@ -1,0 +1,373 @@
+(define-constant CONTRACT_OWNER tx-sender)
+(define-constant MAX_INTEREST_RATE u10000)
+(define-constant MIN_INTEREST_RATE u100)
+(define-constant OPTIMAL_UTILIZATION u8000)
+(define-constant LIQUIDATION_THRESHOLD u8500)
+(define-constant COLLATERAL_RATIO u15000)
+
+(define-constant ERR_NOT_AUTHORIZED (err u100))
+(define-constant ERR_INSUFFICIENT_BALANCE (err u101))
+(define-constant ERR_LOAN_NOT_FOUND (err u102))
+(define-constant ERR_INSUFFICIENT_COLLATERAL (err u103))
+(define-constant ERR_LIQUIDATION_NOT_ALLOWED (err u104))
+(define-constant ERR_POOL_NOT_FOUND (err u105))
+(define-constant ERR_INVALID_AMOUNT (err u106))
+
+(define-data-var total-pools uint u0)
+(define-data-var protocol-fee-rate uint u250)
+
+(define-map pools
+  { pool-id: uint }
+  {
+    asset: principal,
+    total-supplied: uint,
+    total-borrowed: uint,
+    interest-rate: uint,
+    last-update: uint,
+    reserve-factor: uint
+  }
+)
+
+(define-map user-supplies
+  { user: principal, pool-id: uint }
+  { amount: uint, last-update: uint }
+)
+
+(define-map user-borrows
+  { user: principal, pool-id: uint }
+  { amount: uint, last-update: uint }
+)
+
+(define-map loans
+  { loan-id: uint }
+  {
+    borrower: principal,
+    pool-id: uint,
+    amount: uint,
+    collateral-amount: uint,
+    collateral-pool: uint,
+    created-at: uint,
+    last-update: uint
+  }
+)
+
+(define-data-var next-loan-id uint u1)
+
+(define-read-only (calculate-interest-rate (pool-id uint))
+  (match (map-get? pools { pool-id: pool-id })
+    pool-data
+    (let
+      (
+        (utilization-rate (if (> (get total-supplied pool-data) u0)
+                            (/ (* (get total-borrowed pool-data) u10000) (get total-supplied pool-data))
+                            u0))
+      )
+      (if (< utilization-rate OPTIMAL_UTILIZATION)
+        (+ MIN_INTEREST_RATE (/ (* utilization-rate (- u2000 MIN_INTEREST_RATE)) OPTIMAL_UTILIZATION))
+        (+ u2000 (/ (* (- utilization-rate OPTIMAL_UTILIZATION) (- MAX_INTEREST_RATE u2000)) (- u10000 OPTIMAL_UTILIZATION)))
+      )
+    )
+    u0
+  )
+)
+
+(define-read-only (get-pool (pool-id uint))
+  (map-get? pools { pool-id: pool-id })
+)
+
+(define-read-only (get-user-supply (user principal) (pool-id uint))
+  (map-get? user-supplies { user: user, pool-id: pool-id })
+)
+
+(define-read-only (get-user-borrow (user principal) (pool-id uint))
+  (map-get? user-borrows { user: user, pool-id: pool-id })
+)
+
+(define-read-only (get-loan (loan-id uint))
+  (map-get? loans { loan-id: loan-id })
+)
+
+(define-read-only (calculate-health-factor (loan-id uint))
+  (match (map-get? loans { loan-id: loan-id })
+    loan-data
+    (let
+      (
+        (collateral-value (* (get collateral-amount loan-data) u10000))
+        (debt-value (* (get amount loan-data) COLLATERAL_RATIO))
+      )
+      (if (> debt-value u0)
+        (/ collateral-value debt-value)
+        u10000
+      )
+    )
+    u0
+  )
+)
+
+(define-public (create-pool (asset principal) (reserve-factor uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (let
+      (
+        (pool-id (+ (var-get total-pools) u1))
+      )
+      (map-set pools
+        { pool-id: pool-id }
+        {
+          asset: asset,
+          total-supplied: u0,
+          total-borrowed: u0,
+          interest-rate: MIN_INTEREST_RATE,
+          last-update: stacks-block-height,
+          reserve-factor: reserve-factor
+        }
+      )
+      (var-set total-pools pool-id)
+      (ok pool-id)
+    )
+  )
+)
+
+(define-public (supply (pool-id uint) (amount uint))
+  (begin
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (match (map-get? pools { pool-id: pool-id })
+      pool-data
+      (let
+        (
+          (current-supply (default-to { amount: u0, last-update: stacks-block-height } 
+                                     (map-get? user-supplies { user: tx-sender, pool-id: pool-id })))
+          (new-total-supplied (+ (get total-supplied pool-data) amount))
+          (new-user-amount (+ (get amount current-supply) amount))
+        )
+        (map-set pools
+          { pool-id: pool-id }
+          (merge pool-data { 
+            total-supplied: new-total-supplied,
+            interest-rate: (calculate-interest-rate pool-id),
+            last-update: stacks-block-height
+          })
+        )
+        (map-set user-supplies
+          { user: tx-sender, pool-id: pool-id }
+          { amount: new-user-amount, last-update: stacks-block-height }
+        )
+        (ok true)
+      )
+      ERR_POOL_NOT_FOUND
+    )
+  )
+)
+
+(define-public (withdraw (pool-id uint) (amount uint))
+  (begin
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (match (map-get? user-supplies { user: tx-sender, pool-id: pool-id })
+      user-supply
+      (begin
+        (asserts! (>= (get amount user-supply) amount) ERR_INSUFFICIENT_BALANCE)
+        (match (map-get? pools { pool-id: pool-id })
+          pool-data
+          (let
+            (
+              (new-user-amount (- (get amount user-supply) amount))
+              (new-total-supplied (- (get total-supplied pool-data) amount))
+            )
+            (map-set pools
+              { pool-id: pool-id }
+              (merge pool-data { 
+                total-supplied: new-total-supplied,
+                interest-rate: (calculate-interest-rate pool-id),
+                last-update: stacks-block-height
+              })
+            )
+            (if (> new-user-amount u0)
+              (map-set user-supplies
+                { user: tx-sender, pool-id: pool-id }
+                { amount: new-user-amount, last-update: stacks-block-height }
+              )
+              (map-delete user-supplies { user: tx-sender, pool-id: pool-id })
+            )
+            (ok true)
+          )
+          ERR_POOL_NOT_FOUND
+        )
+      )
+      ERR_INSUFFICIENT_BALANCE
+    )
+  )
+)
+
+(define-public (borrow (pool-id uint) (amount uint) (collateral-pool uint) (collateral-amount uint))
+  (begin
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (> collateral-amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (>= (* collateral-amount u10000) (* amount COLLATERAL_RATIO)) ERR_INSUFFICIENT_COLLATERAL)
+    (match (map-get? pools { pool-id: pool-id })
+      pool-data
+      (let
+        (
+          (available-liquidity (- (get total-supplied pool-data) (get total-borrowed pool-data)))
+          (current-borrow (default-to { amount: u0, last-update: stacks-block-height }
+                                     (map-get? user-borrows { user: tx-sender, pool-id: pool-id })))
+          (new-total-borrowed (+ (get total-borrowed pool-data) amount))
+          (new-user-borrow (+ (get amount current-borrow) amount))
+          (loan-id (var-get next-loan-id))
+        )
+        (asserts! (>= available-liquidity amount) ERR_INSUFFICIENT_BALANCE)
+        (map-set pools
+          { pool-id: pool-id }
+          (merge pool-data { 
+            total-borrowed: new-total-borrowed,
+            interest-rate: (calculate-interest-rate pool-id),
+            last-update: stacks-block-height
+          })
+        )
+        (map-set user-borrows
+          { user: tx-sender, pool-id: pool-id }
+          { amount: new-user-borrow, last-update: stacks-block-height }
+        )
+        (map-set loans
+          { loan-id: loan-id }
+          {
+            borrower: tx-sender,
+            pool-id: pool-id,
+            amount: amount,
+            collateral-amount: collateral-amount,
+            collateral-pool: collateral-pool,
+            created-at: stacks-block-height,
+            last-update: stacks-block-height
+          }
+        )
+        (var-set next-loan-id (+ loan-id u1))
+        (ok loan-id)
+      )
+      ERR_POOL_NOT_FOUND
+    )
+  )
+)
+
+(define-public (repay (loan-id uint) (amount uint))
+  (begin
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (match (map-get? loans { loan-id: loan-id })
+      loan-data
+      (begin
+        (asserts! (is-eq (get borrower loan-data) tx-sender) ERR_NOT_AUTHORIZED)
+        (let
+          (
+            (repay-amount (if (<= amount (get amount loan-data)) amount (get amount loan-data)))
+            (new-loan-amount (- (get amount loan-data) repay-amount))
+          )
+          (match (map-get? pools { pool-id: (get pool-id loan-data) })
+            pool-data
+            (let
+              (
+                (new-total-borrowed (- (get total-borrowed pool-data) repay-amount))
+                (current-borrow (unwrap-panic (map-get? user-borrows { user: tx-sender, pool-id: (get pool-id loan-data) })))
+                (new-user-borrow (- (get amount current-borrow) repay-amount))
+              )
+              (map-set pools
+                { pool-id: (get pool-id loan-data) }
+                (merge pool-data { 
+                  total-borrowed: new-total-borrowed,
+                  interest-rate: (calculate-interest-rate (get pool-id loan-data)),
+                  last-update: stacks-block-height
+                })
+              )
+              (if (> new-user-borrow u0)
+                (map-set user-borrows
+                  { user: tx-sender, pool-id: (get pool-id loan-data) }
+                  { amount: new-user-borrow, last-update: stacks-block-height }
+                )
+                (map-delete user-borrows { user: tx-sender, pool-id: (get pool-id loan-data) })
+              )
+              (if (> new-loan-amount u0)
+                (map-set loans
+                  { loan-id: loan-id }
+                  (merge loan-data { 
+                    amount: new-loan-amount,
+                    last-update: stacks-block-height
+                  })
+                )
+                (map-delete loans { loan-id: loan-id })
+              )
+              (ok repay-amount)
+            )
+            ERR_POOL_NOT_FOUND
+          )
+        )
+      )
+      ERR_LOAN_NOT_FOUND
+    )
+  )
+)
+
+(define-public (liquidate (loan-id uint))
+  (begin
+    (match (map-get? loans { loan-id: loan-id })
+      loan-data
+      (let
+        (
+          (health-factor (calculate-health-factor loan-id))
+        )
+        (asserts! (< health-factor LIQUIDATION_THRESHOLD) ERR_LIQUIDATION_NOT_ALLOWED)
+        (match (map-get? pools { pool-id: (get pool-id loan-data) })
+          pool-data
+          (let
+            (
+              (liquidation-amount (get amount loan-data))
+              (collateral-reward (get collateral-amount loan-data))
+              (new-total-borrowed (- (get total-borrowed pool-data) liquidation-amount))
+              (borrower (get borrower loan-data))
+            )
+            (match (map-get? user-borrows { user: borrower, pool-id: (get pool-id loan-data) })
+              user-borrow
+              (let
+                (
+                  (new-user-borrow (- (get amount user-borrow) liquidation-amount))
+                )
+                (map-set pools
+                  { pool-id: (get pool-id loan-data) }
+                  (merge pool-data { 
+                    total-borrowed: new-total-borrowed,
+                    interest-rate: (calculate-interest-rate (get pool-id loan-data)),
+                    last-update: stacks-block-height
+                  })
+                )
+                (if (> new-user-borrow u0)
+                  (map-set user-borrows
+                    { user: borrower, pool-id: (get pool-id loan-data) }
+                    { amount: new-user-borrow, last-update: stacks-block-height }
+                  )
+                  (map-delete user-borrows { user: borrower, pool-id: (get pool-id loan-data) })
+                )
+                (map-delete loans { loan-id: loan-id })
+                (ok collateral-reward)
+              )
+              ERR_LOAN_NOT_FOUND
+            )
+          )
+          ERR_POOL_NOT_FOUND
+        )
+      )
+      ERR_LOAN_NOT_FOUND
+    )
+  )
+)
+
+(define-public (update-protocol-fee (new-fee-rate uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (var-set protocol-fee-rate new-fee-rate)
+    (ok true)
+  )
+)
+
+(define-read-only (get-protocol-fee-rate)
+  (var-get protocol-fee-rate)
+)
+
+(define-read-only (get-total-pools)
+  (var-get total-pools)
+)
