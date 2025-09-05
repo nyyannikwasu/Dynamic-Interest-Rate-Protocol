@@ -12,9 +12,13 @@
 (define-constant ERR_LIQUIDATION_NOT_ALLOWED (err u104))
 (define-constant ERR_POOL_NOT_FOUND (err u105))
 (define-constant ERR_INVALID_AMOUNT (err u106))
+(define-constant ERR_FLASH_LOAN_NOT_REPAID (err u107))
+(define-constant ERR_FLASH_LOAN_FEE_NOT_PAID (err u108))
 
 (define-data-var total-pools uint u0)
 (define-data-var protocol-fee-rate uint u250)
+(define-data-var flash-loan-fee-rate uint u50)
+(define-data-var active-flash-loans uint u0)
 
 (define-map pools
   { pool-id: uint }
@@ -52,6 +56,16 @@
 )
 
 (define-data-var next-loan-id uint u1)
+
+(define-map flash-loan-state
+  { user: principal, nonce: uint }
+  {
+    pool-id: uint,
+    amount: uint,
+    fee: uint,
+    repaid: bool
+  }
+)
 
 (define-read-only (calculate-interest-rate (pool-id uint))
   (match (map-get? pools { pool-id: pool-id })
@@ -370,4 +384,97 @@
 
 (define-read-only (get-total-pools)
   (var-get total-pools)
+)
+
+(define-read-only (calculate-flash-loan-fee (amount uint))
+  (/ (* amount (var-get flash-loan-fee-rate)) u10000)
+)
+
+(define-read-only (get-flash-loan-fee-rate)
+  (var-get flash-loan-fee-rate)
+)
+
+(define-public (flash-loan (pool-id uint) (amount uint))
+  (begin
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (match (map-get? pools { pool-id: pool-id })
+      pool-data
+      (let
+        (
+          (available-liquidity (- (get total-supplied pool-data) (get total-borrowed pool-data)))
+          (flash-fee (calculate-flash-loan-fee amount))
+          (nonce stacks-block-height)
+        )
+        (asserts! (>= available-liquidity amount) ERR_INSUFFICIENT_BALANCE)
+        (map-set flash-loan-state
+          { user: tx-sender, nonce: nonce }
+          {
+            pool-id: pool-id,
+            amount: amount,
+            fee: flash-fee,
+            repaid: false
+          }
+        )
+        (var-set active-flash-loans (+ (var-get active-flash-loans) u1))
+        (ok { amount: amount, fee: flash-fee, nonce: nonce })
+      )
+      ERR_POOL_NOT_FOUND
+    )
+  )
+)
+
+(define-public (repay-flash-loan (nonce uint) (amount uint))
+  (begin
+    (match (map-get? flash-loan-state { user: tx-sender, nonce: nonce })
+      flash-state
+      (let
+        (
+          (expected-repayment (+ (get amount flash-state) (get fee flash-state)))
+        )
+        (asserts! (>= amount expected-repayment) ERR_FLASH_LOAN_FEE_NOT_PAID)
+        (asserts! (is-eq (get repaid flash-state) false) ERR_FLASH_LOAN_NOT_REPAID)
+        (match (map-get? pools { pool-id: (get pool-id flash-state) })
+          pool-data
+          (let
+            (
+              (protocol-fee (/ (* (get fee flash-state) (var-get protocol-fee-rate)) u10000))
+              (supplier-fee (- (get fee flash-state) protocol-fee))
+              (new-total-supplied (+ (get total-supplied pool-data) supplier-fee))
+            )
+            (map-set pools
+              { pool-id: (get pool-id flash-state) }
+              (merge pool-data {
+                total-supplied: new-total-supplied,
+                last-update: stacks-block-height
+              })
+            )
+            (map-set flash-loan-state
+              { user: tx-sender, nonce: nonce }
+              (merge flash-state { repaid: true })
+            )
+            (var-set active-flash-loans (- (var-get active-flash-loans) u1))
+            (ok true)
+          )
+          ERR_POOL_NOT_FOUND
+        )
+      )
+      ERR_FLASH_LOAN_NOT_REPAID
+    )
+  )
+)
+
+(define-public (update-flash-loan-fee (new-fee-rate uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (var-set flash-loan-fee-rate new-fee-rate)
+    (ok true)
+  )
+)
+
+(define-read-only (get-flash-loan-state (user principal) (nonce uint))
+  (map-get? flash-loan-state { user: user, nonce: nonce })
+)
+
+(define-read-only (get-active-flash-loans)
+  (var-get active-flash-loans)
 )
