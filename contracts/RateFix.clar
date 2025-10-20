@@ -19,6 +19,8 @@
 (define-data-var protocol-fee-rate uint u250)
 (define-data-var flash-loan-fee-rate uint u50)
 (define-data-var active-flash-loans uint u0)
+(define-map arbitrage-rewards principal uint)
+(define-data-var arbitrage-reward-percentage uint u100)
 
 (define-map pools
   { pool-id: uint }
@@ -477,4 +479,73 @@
 
 (define-read-only (get-active-flash-loans)
   (var-get active-flash-loans)
+)
+
+(define-read-only (get-arbitrage-opportunity (pool-a-id uint) (pool-b-id uint))
+  (match (map-get? pools { pool-id: pool-a-id })
+    pool-a
+    (match (map-get? pools { pool-id: pool-b-id })
+      pool-b
+      (let
+        (
+          (rate-a (get interest-rate pool-a))
+          (rate-b (get interest-rate pool-b))
+          (rate-diff (if (> rate-a rate-b) (- rate-a rate-b) (- rate-b rate-a)))
+          (higher-rate-pool (if (> rate-a rate-b) pool-a-id pool-b-id))
+          (lower-rate-pool (if (> rate-a rate-b) pool-b-id pool-a-id))
+        )
+        (ok {
+          rate-differential: rate-diff,
+          higher-rate-pool: higher-rate-pool,
+          lower-rate-pool: lower-rate-pool
+        })
+      )
+      (err u105)
+    )
+    (err u105)
+  )
+)
+
+(define-public (execute-arbitrage (pool-a-id uint) (pool-b-id uint) (amount uint))
+  (begin
+    (asserts! (> amount u0) (err u106))
+    (match (get-arbitrage-opportunity pool-a-id pool-b-id)
+      opportunity
+      (let
+        (
+          (rate-diff (get rate-differential opportunity))
+          (current-rewards (default-to u0 (map-get? arbitrage-rewards tx-sender)))
+          (profit-amount (/ (* amount rate-diff) u10000))
+          (reward-amount (/ (* profit-amount (var-get arbitrage-reward-percentage)) u10000))
+          (new-total-rewards (+ current-rewards reward-amount))
+        )
+        (asserts! (> rate-diff u50) (err u601))
+        (map-set arbitrage-rewards tx-sender new-total-rewards)
+        (ok {
+          profit: profit-amount,
+          reward: reward-amount,
+          total-rewards: new-total-rewards
+        })
+      )
+      err-val
+      (err u602)
+    )
+  )
+)
+
+(define-public (set-arbitrage-reward-percentage (new-percentage uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (asserts! (<= new-percentage u1000) (err u603))
+    (var-set arbitrage-reward-percentage new-percentage)
+    (ok new-percentage)
+  )
+)
+
+(define-read-only (get-user-arbitrage-rewards (user principal))
+  (ok (default-to u0 (map-get? arbitrage-rewards user)))
+)
+
+(define-read-only (get-arbitrage-reward-percentage)
+  (var-get arbitrage-reward-percentage)
 )
