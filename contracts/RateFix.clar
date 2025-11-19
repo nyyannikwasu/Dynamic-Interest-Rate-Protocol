@@ -14,6 +14,9 @@
 (define-constant ERR_INVALID_AMOUNT (err u106))
 (define-constant ERR_FLASH_LOAN_NOT_REPAID (err u107))
 (define-constant ERR_FLASH_LOAN_FEE_NOT_PAID (err u108))
+(define-constant ERR_PROTOCOL_PAUSED (err u9999))
+(define-constant ERR_ALREADY_PAUSED (err u10000))
+(define-constant ERR_NOT_PAUSED (err u10001))
 
 (define-data-var total-pools uint u0)
 (define-data-var protocol-fee-rate uint u250)
@@ -58,6 +61,9 @@
 )
 
 (define-data-var next-loan-id uint u1)
+(define-data-var protocol-paused bool false)
+(define-data-var pause-timestamp uint u0)
+(define-data-var pause-reason (optional (string-utf8 100)) none)
 
 (define-map flash-loan-state
   { user: principal, nonce: uint }
@@ -146,6 +152,7 @@
 
 (define-public (supply (pool-id uint) (amount uint))
   (begin
+    (asserts! (not (var-get protocol-paused)) ERR_PROTOCOL_PAUSED)
     (asserts! (> amount u0) ERR_INVALID_AMOUNT)
     (match (map-get? pools { pool-id: pool-id })
       pool-data
@@ -216,6 +223,7 @@
 
 (define-public (borrow (pool-id uint) (amount uint) (collateral-pool uint) (collateral-amount uint))
   (begin
+    (asserts! (not (var-get protocol-paused)) ERR_PROTOCOL_PAUSED)
     (asserts! (> amount u0) ERR_INVALID_AMOUNT)
     (asserts! (> collateral-amount u0) ERR_INVALID_AMOUNT)
     (asserts! (>= (* collateral-amount u10000) (* amount COLLATERAL_RATIO)) ERR_INSUFFICIENT_COLLATERAL)
@@ -321,6 +329,7 @@
 
 (define-public (liquidate (loan-id uint))
   (begin
+    (asserts! (not (var-get protocol-paused)) ERR_PROTOCOL_PAUSED)
     (match (map-get? loans { loan-id: loan-id })
       loan-data
       (let
@@ -398,6 +407,7 @@
 
 (define-public (flash-loan (pool-id uint) (amount uint))
   (begin
+    (asserts! (not (var-get protocol-paused)) ERR_PROTOCOL_PAUSED)
     (asserts! (> amount u0) ERR_INVALID_AMOUNT)
     (match (map-get? pools { pool-id: pool-id })
       pool-data
@@ -548,4 +558,37 @@
 
 (define-read-only (get-arbitrage-reward-percentage)
   (var-get arbitrage-reward-percentage)
+)
+
+(define-read-only (is-protocol-paused)
+  (var-get protocol-paused)
+)
+
+(define-read-only (get-pause-details)
+  {
+    paused: (var-get protocol-paused),
+    timestamp: (var-get pause-timestamp),
+    reason: (var-get pause-reason)
+  }
+)
+
+(define-public (emergency-pause (reason (optional (string-utf8 100))))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (asserts! (not (var-get protocol-paused)) ERR_ALREADY_PAUSED)
+    (var-set protocol-paused true)
+    (var-set pause-timestamp stacks-block-height)
+    (var-set pause-reason reason)
+    (ok true)
+  )
+)
+
+(define-public (unpause)
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (asserts! (var-get protocol-paused) ERR_NOT_PAUSED)
+    (var-set protocol-paused false)
+    (var-set pause-reason none)
+    (ok true)
+  )
 )
